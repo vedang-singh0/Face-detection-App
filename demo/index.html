@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Human Face Verifier</title>
+  <style>
+    :root { --bg:#0b0b0b; --fg:#e8e8e8; --muted:#9aa0a6; --ok:#22c55e; --warn:#ef4444; --card:#1b1b1b; }
+    * { box-sizing: border-box; }
+    html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font: 16px/1.45 system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial; }
+    h1 { font-weight:600; font-size:1.15rem; margin:0; }
+    .wrap { max-width:1100px; margin: 16px auto; padding: 16px; }
+    .grid { display:grid; grid-template-columns: 1fr 340px; gap:16px; align-items:start; }
+    .card { background:var(--card); border:1px solid #2a2a2a; border-radius:16px; padding:16px; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .btn { background:#2b2b2b; border:1px solid #3a3a3a; color:var(--fg); padding:.6rem .9rem; border-radius:12px; cursor:pointer; transition:.2s; }
+    .btn:hover { background:#353535; }
+    .btn.primary { background:#3a3a3a; }
+    .btn.danger { background:#3a2323; }
+    .pill { font-size:.85rem; padding:.25rem .5rem; border-radius:999px; border:1px solid #333; color:var(--muted); }
+    .status { font-size: 2rem; font-weight:700; margin: 8px 0 0; }
+    .status.ok { color: var(--ok); }
+    .status.warn { color: var(--warn); }
+    .muted { color: var(--muted); }
+    canvas, video, img { max-width:100%; border-radius:12px; display:block; }
+    #liveCanvas { width:100%; aspect-ratio: 16/9; background:#000; }
+    #refCanvas { width:100%; aspect-ratio: 1/1; background:#000; }
+    .small { font-size:.8rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    .badge { display:inline-block; padding:.2rem .5rem; border-radius:6px; background:#232323; border:1px solid #2f2f2f; }
+    .kv { display:grid; grid-template-columns: auto 1fr; gap:6px 10px; align-items:center; }
+    .kv div:nth-child(odd) { color:var(--muted); }
+    .mt8{margin-top:8px} .mt12{margin-top:12px} .mt16{margin-top:16px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <h1>Human Face Verifier (Webcam + Reference)</h1>
+      <span class="pill">Runs fully in your browser</span>
+    </div>
+
+    <div class="grid">
+      <!-- Live feed & overlay -->
+      <div class="card">
+        <div class="row mt8">
+          <button id="btnStart" class="btn primary">Start Camera</button>
+          <button id="btnStop" class="btn danger">Stop</button>
+          <label class="btn" for="refFile">Upload Reference</label>
+          <input id="refFile" type="file" accept="image/*" hidden />
+          <button id="btnCaptureRef" class="btn">Capture Reference from Webcam</button>
+        </div>
+        <div class="row small muted mt8">Tip: Upload or capture a clear, front-facing photo. Then start webcam and look at the camera.</div>
+        <canvas id="liveCanvas"></canvas>
+        <video id="video" playsinline muted style="display:none"></video>
+      </div>
+
+      <!-- Reference & Status -->
+      <div class="card">
+        <div class="row" style="justify-content:space-between; align-items:center;">
+          <div>
+            <div class="muted small">Reference Face</div>
+            <div class="small">Used to verify the live person</div>
+          </div>
+          <span id="modelBadge" class="badge small">Loading models…</span>
+        </div>
+        <canvas id="refCanvas"></canvas>
+        <div class="kv mt12 small">
+          <div>Similarity:</div><div class="mono" id="similarity">—</div>
+          <div>Threshold:</div><div class="mono" id="threshold">0.70</div>
+          <div>Backend:</div><div class="mono" id="backend">—</div>
+          <div>FPS:</div><div class="mono" id="fps">—</div>
+        </div>
+        <div id="matchStatus" class="status">No reference</div>
+        <div class="small muted mt8">Green = same person (match). Red = not the same person.</div>
+      </div>
+    </div>
+
+    <div class="card mt16 small muted">
+      <b>Privacy:</b> All processing happens locally in your browser using <code>@vla dmandic/human</code>. No images leave your device.
+    </div>
+  </div>
+
+  <script type="module">
+    import Human from 'https://cdn.jsdelivr.net/npm/@vladmandic/human/dist/human.esm.js';
+
+    // ---- Configuration ----
+    const human = new Human({
+      modelBasePath: 'https://cdn.jsdelivr.net/npm/@vladmandic/human/models',
+      cacheSensitivity: 0,
+      // Only enable what we need for verification
+      face: {
+        enabled: true,
+        detector: { rotation: true, return: true, minConfidence: 0.6 },
+        mesh: { enabled: true },
+        description: { enabled: true },
+        // Optional helpers; disable to save cycles
+        iris: { enabled: false },
+        emotion: { enabled: false },
+        age: { enabled: false },
+        gender: { enabled: false },
+      },
+      body: { enabled: false },
+      hand: { enabled: false },
+      object: { enabled: false },
+      gesture: { enabled: false },
+      segmentation: { enabled: false },
+      filter: { enabled: true, equalization: true, flip: true },
+    });
+
+    // ---- DOM ----
+    const els = {
+      video: document.getElementById('video'),
+      liveCanvas: document.getElementById('liveCanvas'),
+      refCanvas: document.getElementById('refCanvas'),
+      btnStart: document.getElementById('btnStart'),
+      btnStop: document.getElementById('btnStop'),
+      btnCaptureRef: document.getElementById('btnCaptureRef'),
+      refFile: document.getElementById('refFile'),
+      similarity: document.getElementById('similarity'),
+      threshold: document.getElementById('threshold'),
+      matchStatus: document.getElementById('matchStatus'),
+      backend: document.getElementById('backend'),
+      fps: document.getElementById('fps'),
+      modelBadge: document.getElementById('modelBadge'),
+    };
+
+    const ctxLive = els.liveCanvas.getContext('2d');
+    const ctxRef  = els.refCanvas.getContext('2d');
+
+    // Parameters
+    let running = false;
+    let raf = null;
+    const MATCH_THRESHOLD = 0.70; // >= 0.50 is often acceptable; 0.70 is stricter
+    els.threshold.textContent = MATCH_THRESHOLD.toFixed(2);
+
+    // Reference descriptor (embedding)
+    let refDescriptor = null;
+    let lastFrameTime = performance.now();
+
+    // ---- Helpers ----
+    function drawStatus(text, ok) {
+      els.matchStatus.textContent = text;
+      els.matchStatus.classList.toggle('ok', !!ok);
+      els.matchStatus.classList.toggle('warn', !ok);
+    }
+
+    async function initModels() {
+      await human.load();
+      await human.warmup();
+      els.modelBadge.textContent = 'Models ready';
+      els.backend.textContent = human.tf?.getBackend?.() || '—';
+    }
+
+    async function startCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia
+      ({ video: { facingMode: 'user', width: { ideal: 1280 },
+         height: { ideal: 720 } },
+         audio: false });
+      els.video.srcObject = stream;
+      await els.video.play();
+      // Fit canvas sizes to video
+      els.liveCanvas.width = els.video.videoWidth;
+      els.liveCanvas.height = els.video.videoHeight;
+      running = true;
+      loop();
+    }
+
+    function stopCamera() {
+      running = false;
+      cancelAnimationFrame(raf);
+      const s = els.video.srcObject; if (s) { s.getTracks().forEach(t => t.stop()); }
+      els.video.srcObject = null;
+      ctxLive.clearRect(0,0,els.liveCanvas.width, els.liveCanvas.height);
+    }
+
+    async function extractFaceDescriptorFromCanvas(sourceCanvas) {
+      const res = await human.detect(sourceCanvas);
+      if (!res.face || res.face.length === 0) return null;
+      // choose the most confident face
+      const f = res.face.sort((a,b) => (b.score ?? 0) - (a.score ?? 0))[0];
+      return f.embedding || f.descriptor || null; // depending on version naming
+    }
+
+    async function setReferenceFromImage(img) {
+      // Fit ref canvas
+      const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+      els.refCanvas.width = 320; els.refCanvas.height = 320;
+      ctxRef.clearRect(0,0,els.refCanvas.width, els.refCanvas.height);
+      // Draw centered square crop
+      const sx = ((img.naturalWidth||img.width) - side)/2;
+      const sy = ((img.naturalHeight||img.height) - side)/2;
+      ctxRef.drawImage(img, sx, sy, side, side, 0, 0, els.refCanvas.width, els.refCanvas.height);
+      refDescriptor = await extractFaceDescriptorFromCanvas(els.refCanvas);
+      if (refDescriptor) {
+        drawStatus('Reference saved ✓', true);
+      } else {
+        drawStatus('No face in reference image', false);
+      }
+    }
+
+    // ---- Main loop ----
+    async function loop() {
+      if (!running) return;
+      const now = performance.now();
+      const dt = now - lastFrameTime; // ms
+      lastFrameTime = now;
+
+      // Run detection
+      const result = await human.detect(els.video);
+
+      // Draw frame
+      ctxLive.drawImage(els.video, 0, 0, els.liveCanvas.width, els.liveCanvas.height);
+      human.draw.face(els.liveCanvas, result.face, { drawBoxes: true, drawLabels: false });
+
+      // FPS (rough)
+      els.fps.textContent = (1000 / Math.max(dt, 1)).toFixed(1);
+
+      // Compare if reference exists and a face detected
+      if (refDescriptor && result.face && result.face.length > 0) {
+        const live = result.face[0];
+        const liveDesc = live.embedding || live.descriptor || null;
+        if (liveDesc) {
+          // similarity() returns 0..1 where 1 is identical
+          const sim = human.match.similarity(refDescriptor, liveDesc);
+          els.similarity.textContent = sim.toFixed(3);
+          const isMatch = sim >= MATCH_THRESHOLD;
+          drawStatus(isMatch ? 'MATCH' : 'NOT A MATCH', isMatch);
+        } else {
+          els.similarity.textContent = '—';
+          drawStatus('Face found, no descriptor', false);
+        }
+      } else {
+        els.similarity.textContent = '—';
+        if (!refDescriptor) drawStatus('No reference', false);
+      }
+
+      raf = requestAnimationFrame(loop);
+    }
+
+    // ---- UI handlers ----
+    els.btnStart.addEventListener('click', async () => {
+      if (!human.state || human.state === 'config') await initModels();
+      startCamera().catch(err => alert('Camera error: ' + err.message));
+    });
+
+    els.btnStop.addEventListener('click', stopCamera);
+
+    els.refFile.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const img = new Image();
+      img.onload = async () => { await setReferenceFromImage(img); };
+      img.onerror = () => alert('Could not load image');
+      img.src = URL.createObjectURL(file);
+    });
+
+    els.btnCaptureRef.addEventListener('click', async () => {
+      if (!els.video.srcObject) {
+        alert('Start the camera first, then look straight at it.');
+        return;
+      }
+      // Draw a centered square crop from the live canvas into ref canvas
+      const side = Math.min(els.liveCanvas.width, els.liveCanvas.height);
+      const sx = (els.liveCanvas.width - side)/2;
+      const sy = (els.liveCanvas.height - side)/2;
+      els.refCanvas.width = 320; els.refCanvas.height = 320;
+      ctxRef.clearRect(0,0,els.refCanvas.width, els.refCanvas.height);
+      ctxRef.drawImage(els.liveCanvas, sx, sy, side, side, 0, 0, els.refCanvas.width, els.refCanvas.height);
+      refDescriptor = await extractFaceDescriptorFromCanvas(els.refCanvas);
+      if (refDescriptor) {
+        drawStatus('Reference saved ✓', true);
+      } else {
+        drawStatus('Could not extract face from capture', false);
+      }
+    });
+
+    // Preload models as soon as tab is idle (optional)
+    if ('requestIdleCallback' in window) {
+      requestIdleCallback(() => initModels());
+    } else {
+      setTimeout(() => initModels(), 500);
+    }
+  </script>
+</body>
+</html>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Human Face Verifier</title>
+  <style>
+    :root {
+      --bg: #0f172a; 
+      --fg: #f1f5f9; 
+      --muted: #94a3b8; 
+      --ok: #22c55e; 
+      --warn: #ef4444; 
+      --card: #1e293b; 
+      --accent: #3b82f6;
+      --accent2: #6366f1;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font: 16px/1.55 "Inter", system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial; }
+    h1 { font-weight:700; font-size:1.35rem; margin:0; background: linear-gradient(90deg, var(--accent), var(--accent2)); background-clip: text; -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+    .wrap { max-width:1100px; margin: 24px auto; padding: 20px; }
+    .grid { display:grid; grid-template-columns: 1fr 340px; gap:20px; align-items:start; }
+    .card { background:var(--card); border:1px solid rgba(255,255,255,.08); border-radius:20px; padding:20px; box-shadow: 0 12px 32px rgba(0,0,0,.35); backdrop-filter: blur(10px); }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .btn { background:linear-gradient(135deg, #1e293b, #334155); border:none; color: (--fg); padding:.65rem 1rem; border-radius:12px; cursor:pointer; transition:.25s; font-weight:500; }
+    .btn:hover { background:linear-gradient(135deg, #334155, #475569); transform:translateY(-2px); box-shadow:0 4px 12px rgba(0,0,0,.4); }
+    .btn.primary { background:linear-gradient(135deg, var(--accent), var(--accent2)); }
+    .btn.primary:hover { opacity:.9; }
+    .btn.danger { background:linear-gradient(135deg, #dc2626, #b91c1c); }
+    .pill { font-size:.85rem; padding:.3rem .7rem; border-radius:999px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.1); color:var(--muted); }
+    .status { font-size: 2rem; font-weight:800; margin: 12px 0 0; letter-spacing:-1px; }
+    .status.ok { color: var(--ok); text-shadow:0 0 12px rgba(34,197,94,.5); }
+    .status.warn { color: var(--warn); text-shadow:0 0 12px rgba(239,68,68,.5); }
+    .muted { color: var(--muted); }
+    canvas, video, img { max-width:100%; border-radius:16px; display:block; border:2px solid rgba(255,255,255,.05); }
+    #liveCanvas { width:100%; aspect-ratio: 16/9; background:#000; }
+    #refCanvas { width:100%; aspect-ratio: 1/1; background:#000; }
+    .small { font-size:.8rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    .badge { display:inline-block; padding:.25rem .6rem; border-radius:8px; background:linear-gradient(135deg, #1e293b, #334155); border:1px solid rgba(255,255,255,.1); font-weight:500; }
+    .kv { display:grid; grid-template-columns: auto 1fr; gap:6px 12px; align-items:center; }
+    .kv div:nth-child(odd) { color:var(--muted); }
+    .mt8{margin-top:8px} .mt12{margin-top:12px} .mt16{margin-top:16px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:14px;">
+      <h1>Human Face Verifier (Webcam + Reference)</h1>
+      <span class="pill">⚡ Runs fully in your browser</span>
+    </div>
+
+    <div class="grid"> 
+      <!-- Live feed & overlay -->
+      <div class="card">
+        <div class="row mt8">
+          <button id="btnStart" class="btn primary">▶ Start Camera</button>
+          <button id="btnStop" class="btn danger">⏹ Stop</button>
+          <label class="btn" for="refFile">📁 Upload Reference</label>
+          <input id="refFile" type="file" accept="image/*" hidden />
+          <button id="btnCaptureRef" class="btn">📷 Capture Reference</button>
+        </div>
+        <div class="row small muted mt8">💡 Tip: Upload or capture a clear, front-facing photo. Then start webcam and look at the camera.</div>
+        <canvas id="liveCanvas"></canvas>
+        <video id="video" playsinline muted style="display:none"></video>
+      </div>
+
+      <!-- Reference & Status -->
+      <div class="card">
+        <div class="row" style="justify-content:space-between; align-items:center;">
+          <div>
+            <div class="muted small">Reference Face</div>
+            <div class="small">Used to verify the live person</div>
+          </div>
+          <span id="modelBadge" class="badge small">Loading models…</span>
+        </div>
+        <canvas id="refCanvas"></canvas>
+        <div class="kv mt12 small">
+          <div>Similarity:</div><div class="mono" id="similarity">—</div>
+          <div>Threshold:</div><div class="mono" id="threshold">0.70</div>
+          <div>Backend:</div><div class="mono" id="backend">—</div>
+          <div>FPS:</div><div class="mono" id="fps">—</div>
+        </div>
+        <div id="matchStatus" class="status">No reference</div>
+        <div class="small muted mt8">✅ Green = same person (match). ❌ Red = not the same person.</div>
+      </div>
+    </div>
+
+    <div class="card mt16 small muted">
+      🔒 <b>Privacy:</b> All processing happens locally in your browser using <code>@vladmandic/human</code>. No images leave your device.
+    </div>
+  </div>
+
+  <!-- keep your original JS untouched -->
+  <script type="module" src="script.js"></script>
+</body>
+</html>
